@@ -1,0 +1,10 @@
+state.json
+.env*
+quota*.jsonl
+*.lock
+daemon.out
+__pycache__/
+.venv/
+node_modules/
+tmp/
+downloads/

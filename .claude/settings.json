@@ -1,0 +1,4 @@
+{
+  "worktree": { "bgIsolation": "none" },
+  "statusLine": { "type": "command", "command": "python3 \"/FULL/PATH/TO/small-agent-loop/statusline.py\"" }
+}

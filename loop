@@ -1,0 +1,430 @@
+#!/usr/bin/env python3
+"""A small agent loop. A background Claude agent chooses its own work, finishes it, logs what it learned, stops.
+
+  ./loop start         run in the background: every minute, check on the agents, and start one if the quota allows
+  ./loop stop          start nothing more; agents that are working finish
+  ./loop stop --now    also stop the agents and put their items back on the board
+  ./loop status        what is running, the quota, the board
+  ./loop set ID STATUS change an item's status, under the lock
+  ./loop take NAME ID TITLE   an agent that chose its own work claims it, as a new item or as an idea on the board
+  ./loop tick          do one check by hand, then exit
+
+Item statuses: idea (any agent may take it), claimed, check (needs an agent who did not do the work), done,
+ready (half done or released, so it goes to the next agent), "waiting for ID", "blocked: why".
+Claims are made under a lock, so two agents cannot take the same item.
+Each check runs this file afresh, so an edit takes effect within a minute.
+"""
+import fcntl, json, os, re, shutil, signal, subprocess, sys, time
+from contextlib import contextmanager
+from pathlib import Path
+
+HOME = Path(__file__).resolve().parent
+BOARD, DONE, STATE, RUNS = HOME / "board.md", HOME / "done.md", HOME / "state.json", HOME / "runs.log"
+QUOTA = Path(os.environ.get("LOOP_QUOTA_FILE") or HOME / "quota.jsonl")   # statusline.py writes it
+MODEL, HOURS = "opus", 3          # one agent's model and time limit
+AGENTS = int(os.environ.get("LOOP_AGENTS") or 1)   # how many may work at once
+FIVE_HOUR_MAX = 60                # start nothing above this % of the five-hour limit: you need the rest
+DISK_MIN = float(os.environ.get("LOOP_DISK_MIN") or 20)   # start nothing with fewer GB free
+STALE_MIN, STALE_ROOM = 60, 5     # a reading older than an hour needs five points to spare
+QUIET_TICKS = 10                  # an agent that says it is done but left its item claimed gets this many minutes
+GOALS = tuple((os.environ.get("LOOP_GOALS") or "main").split(","))   # EDIT: your goals, such as "main,second". They share the agents evenly.
+                                  # An item without a "goal:" line belongs to the first. Explain each one on the board.
+NEW_MAX = 3                       # a goal with this many agents at work gets no new work of its own choice, so that you can keep up
+REST = 3600                       # when an agent finds nothing worth doing for a goal, wait this long before asking again
+WEEK = 7 * 86400
+STATUS = re.compile(r"idea|ready|claimed|check|done|waiting for \S+|blocked: .+")
+# Agents get a clean environment, because the shell that starts the loop can hold tokens they don't need.
+# They use the login that Claude Code has saved, or CLAUDE_CODE_OAUTH_TOKEN if you set it.
+ENV = {k: os.environ[k] for k in ("HOME", "USER", "LOGNAME", "SHELL", "TMPDIR", "TZ", "CLAUDE_CODE_OAUTH_TOKEN",
+                                  "LOOP_PATH", "LOOP_QUOTA_FILE", "LOOP_AGENTS", "LOOP_GOALS") if k in os.environ}
+ENV |= {"LANG": "en_US.UTF-8", "TERM": "xterm-256color",
+        "PATH": os.environ.get("LOOP_PATH") or f"{Path.home()}/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"}
+
+
+def run(*cmd, timeout=120):
+    try:
+        p = subprocess.run(cmd, cwd=HOME, env=ENV, capture_output=True, text=True, timeout=timeout, stdin=subprocess.DEVNULL)
+        return p.returncode, p.stdout + p.stderr
+    except (subprocess.TimeoutExpired, OSError) as e:
+        return 1, str(e)
+
+
+def log(text):
+    with open(RUNS, "a") as f:
+        f.write(f"{time.strftime('%Y-%m-%d %H:%M')}  {' '.join(text.split())}\n")
+
+
+def note(st, text):
+    """Log a condition once, when it starts, and not on every tick."""
+    if st.get("note") != text.split(":")[0]:
+        log(text)
+        st["note"] = text.split(":")[0]
+
+
+@contextmanager
+def locked(name):
+    with open(HOME / name, "a+") as f:
+        fcntl.flock(f, fcntl.LOCK_EX)
+        yield f
+
+
+def load():
+    st = json.loads(STATE.read_text()) if STATE.exists() else {}
+    st.setdefault("agents", [st.pop("agent")] if st.get("agent") else [])
+    return st
+
+
+def write(path, text):
+    tmp = path.with_suffix(".tmp")
+    tmp.write_text(text)
+    os.replace(tmp, path)
+
+
+# --- the board -------------------------------------------------------------------------------------------------------
+
+def items():
+    """[(id, title, status, block)] in board order. An item is '## id: title' with a 'status:' line under it."""
+    out = []
+    for block in re.split(r"(?m)^(?=## )", BOARD.read_text())[1:]:
+        head = re.match(r"## ([\w-]+): (.+)", block)
+        status = re.search(r"(?m)^status: *(.+?) *$", block)
+        if head and status:
+            out.append((head[1], head[2], status[1], block))
+    return out
+
+
+def set_status(iid, new):
+    if not STATUS.fullmatch(new):
+        sys.exit(f"'{new}' is not a status. Use ready, claimed, check, done, 'waiting for ID' or 'blocked: why'.")
+    with locked("board.lock"):
+        block = next((b for i, _, _, b in items() if i == iid), None)
+        if block is None:
+            sys.exit(f"no item {iid} on the board")
+        write(BOARD, BOARD.read_text().replace(block, re.sub(r"(?m)^status:.*$", lambda m: f"status: {new}", block, count=1), 1))
+
+
+def take(name, iid, title):
+    """An agent that chose its own work claims it."""
+    with locked("tick.lock"):
+        st = load()
+        a = next((a for a in st["agents"] if a["name"] == name and a["item"] == name), None)
+        if not a:
+            sys.exit(f"{name} is not an agent without an item")
+        if not re.fullmatch(r"[a-z][a-z0-9-]*", iid) or "\n" in title:
+            sys.exit("an ID is lower-case letters, digits, and hyphens, and a title is one line")
+        now = next((s for i, _, s, _ in items() if i == iid), None)
+        if now not in (None, "idea", "ready"):
+            sys.exit(f"{iid} is taken: {now}. Choose something else.")
+        if now is None:
+            if DONE.exists() and f"## {iid}: " in DONE.read_text():
+                sys.exit(f"{iid} is already in done.md. Read it, and use a new ID if yours is different.")
+            with locked("board.lock"):
+                goal = "" if a["goal"] == GOALS[0] else f"goal: {a['goal']}\n"
+                write(BOARD, BOARD.read_text().rstrip() + f"\n\n## {iid}: {title}\nstatus: idea\n{goal}\n")
+        set_status(iid, "claimed")
+        a["item"] = iid
+        write(STATE, json.dumps(st, indent=1))
+    log(f"TAKE {iid} {a['id']} ({title})")
+    print(f"{iid} is yours. Now fill in its parts on board.md.")
+
+
+def archive_done():
+    """Move done items to done.md and make the items that waited for them ready."""
+    with locked("board.lock"):
+        text = BOARD.read_text()
+        for iid, _, status, block in items():
+            if status == "done":
+                with open(DONE, "a") as f:
+                    f.write(block.rstrip() + "\n\n")
+                text = re.sub(rf"(?m)^status: *waiting for {re.escape(iid)} *$", "status: ready", text.replace(block, "", 1))
+        if text != BOARD.read_text():
+            write(BOARD, text)
+
+
+# --- the quota -------------------------------------------------------------------------------------------------------
+
+def quota():
+    """(may an agent start, one line that says why). Sessions repeat old readings, and use only rises within one window,
+    so the highest reading in the newest window is the freshest one."""
+    rows = []
+    try:
+        with open(QUOTA, "rb") as f:
+            f.seek(max(0, QUOTA.stat().st_size - 8_000_000))
+            for line in f:
+                try:
+                    d = json.loads(line)
+                    if ((d.get("rate_limits") or {}).get("seven_day") or {}).get("resets_at"):
+                        rows.append((d["ts"], d["rate_limits"]))
+                except ValueError:
+                    continue
+    except OSError:
+        pass
+    if not rows:
+        return False, "no quota reading, see README.md, step 3"
+    now, ts = time.time(), rows[-1][0]
+
+    def used(window):
+        seen = [(r[window]["resets_at"], r[window]["used_percentage"]) for _, r in rows
+                if (r.get(window) or {}).get("resets_at")]
+        reset = max((s[0] for s in seen), default=0)
+        return (0 if reset <= now else max(p for r, p in seen if r == reset)), reset
+
+    week, reset = used("seven_day")
+    while reset <= now:                       # the window in the last reading is over, and a new one has begun
+        reset += WEEK
+    passed, five, age = 100 - (reset - now) / WEEK * 100, used("five_hour")[0], (now - ts) / 60
+    line = f"week {week:.0f}% used, {passed:.0f}% passed, five-hour {five:.0f}% used, reading {age:.0f} min old"
+    room = week + (STALE_ROOM if age > STALE_MIN else 0) < passed and five < FIVE_HOUR_MAX
+    return room, line
+
+
+def cost(session):
+    """What one session has cost at list price, as the status line last reported it."""
+    code, out = run("grep", session, str(QUOTA))
+    rows = [json.loads(x) for x in out.splitlines() if x.startswith("{") and x.endswith("}")]
+    return max((r["cost"] for r in rows if r.get("cost")), default=0)
+
+
+# --- the agent -------------------------------------------------------------------------------------------------------
+
+FINISH = """Put your files in work/{iid}/. Finished means: the result is in work/{iid}/, your entry is at the end of log.md, and you ran one of these.
+- ./loop set {iid} check     if the item's Check line asks for another agent and the main claim is new or has changed
+- ./loop set {iid} done      in any other case where the work meets its Done line
+- ./loop set {iid} "blocked: <what is missing, and what would lift it>"
+{limit}"""
+
+WORKER = """You have item {iid} on the board, and the loop has claimed it for you. Do it, and stop when it is finished.
+
+{block}
+""" + FINISH
+
+CHOOSER = """Nobody has assigned you anything. You decide what to work on, and then you do it. This turn is for the goal "{goal}".
+
+Read board.md, the last entries in log.md, and whatever recent work left open. Then choose what you judge most worth doing now. Read the goal broadly.
+- Ask a question that nobody here has asked.
+- Take an idea from the board, change it first if you like, or ignore them all. Ideas are suggestions, not a queue.
+- Take a result that held up, and look for the same thing somewhere else.
+- Look again at something marked done, from an angle its notes don't mention.
+- Fix or build whatever holds the loop back most, such as a tool. Removing something counts.
+- Work on something outside the goals, if you judge it worth more.
+
+Before you commit, look for a duplicate in log.md, done.md, and published work. Then claim it: ./loop take {name} ID "Title"
+ID is a short new name, or the ID of the idea you chose. If the claim is refused, somebody has it, so choose something else.
+Under your item on board.md, write its Want, Why, Done, and Check, and a line "Passed over:" with what you decided against and why.
+If nothing is worth its cost, claim nothing. Say why in log.md, with what would change that, and stop.
+
+""" + FINISH.replace("{iid}", "ID")
+
+CHECKER = """You are checking item {iid}, which another agent did. You had no part in it. Try to prove its main claim wrong.
+
+{block}
+The result is in work/{iid}/. Where you can, reach your own answer before you read theirs, and run code instead of judging by eye.
+Write what you tried and what you found in work/{iid}/check.md, and add your entry at the end of log.md. Then finish one of two ways.
+- The main claim stands: correct any smaller error yourself, list each correction in check.md, and run ./loop set {iid} done. If you change the lead or a number in it, test your new wording as hard as you tested theirs, because nobody checks it after you.
+- The main claim has to change: add a line "Check found: <what is wrong>" to the item on board.md, and run ./loop set {iid} ready
+{limit}"""
+
+
+def agents():
+    code, out = run("claude", "agents", "--json", "--all")
+    try:
+        return [a for a in json.loads(out) if a.get("kind") == "background"] if code == 0 else None
+    except ValueError:
+        return None
+
+
+def start(st, item, goal, line):
+    iid, title, status, block = item
+    role, text = {"check": ("checker", CHECKER), "open": ("chooser", CHOOSER)}.get(status, ("worker", WORKER))
+    end = time.time() + HOURS * 3600
+    limit = f"You have {HOURS} hours: at {time.strftime('%H:%M', time.localtime(end))} the loop stops you, so log and set the status before then."
+    label = f"{iid}-{role}-{time.strftime('%d%H%M')}"
+    if role == "chooser":
+        iid = label                           # until it takes an item
+    else:
+        set_status(iid, "claimed")
+    code, out = run("claude", "--bg", "-n", label, "--model", MODEL, "--permission-mode", "auto", "--strict-mcp-config",
+                    "--", text.format(iid=iid, block=block, limit=limit, name=label, goal=goal))
+    me = None
+    for wait in (0, 2, 4, 8) if not code else ():      # the list can fail or lag for a moment
+        time.sleep(wait)
+        if me := next((a for a in agents() or [] if a.get("name") == label), None):
+            break
+    if not me:
+        run("claude", "stop", label)                    # never leave an agent running that nobody tracks
+        if role != "chooser":
+            set_status(iid, "blocked: the loop could not start an agent")
+        return log(f"ERROR {iid}: start failed: {out[-300:]}")
+    a = {"item": iid, "goal": goal, "role": role, "was": "ready" if role == "chooser" else status, "id": me["id"], "session": me["sessionId"],
+         "name": label, "began": time.time(), "end": end, "quiet": 0}
+    st["agents"].append(a)
+    st.setdefault("last", {})[goal] = time.time()
+    st["note"] = ""
+    log(f"START {iid} {role} {me['id']} ({title}) | {line}")
+
+
+def finished(st, a):
+    """True when this agent has ended. Settles its item, logs what it cost, and commits."""
+    listed = agents()
+    if listed is None:
+        note(st, "ERROR cannot list agents")
+        return False
+    me = next((x for x in listed if x["id"] == a["id"]), {"state": "gone"})
+    state = me.get("state")
+    status = next((s for i, _, s, _ in items() if i == a["item"]), "done")
+    late = time.time() > a["end"]
+    if state == "working" and not late:
+        a["quiet"] = a["quiet"] + 1 if me.get("status") == "idle" and status != "claimed" else 0   # a leftover helper can hold it at "working"
+        if a["quiet"] < 3:
+            return False
+    if state in ("done", "blocked") and status == "claimed" and not late and a["quiet"] < QUIET_TICKS:
+        a["quiet"] += 1                       # it can show "done" while it waits for its own background command
+        return False
+    run("claude", "stop", a["id"])
+    if status == "claimed":                   # it ended without a result
+        tries = st.setdefault("tries", {})
+        tries[a["item"]] = tries.get(a["item"], 0) + 1
+        status = a["was"] if tries[a["item"]] < 2 else "blocked: two agents ended without a result, see runs.log"
+        set_status(a["item"], status)
+        status = f"no result ({'out of time' if late else state}), now {status}"
+    else:
+        st.get("tries", {}).pop(a["item"], None)
+    if a["item"] == a["name"]:
+        status = "took nothing"
+        st.setdefault("rest", {})[a["goal"]] = time.time() + REST
+    log(f"END {a['item']} {a['role']} {a['id']}: {status} | {(time.time() - a['began']) / 60:.0f} min, ${cost(a['session']):.2f} | {quota()[1]}")
+    run("claude", "rm", a["id"])              # drops it from the list; `claude --resume` still has the conversation
+    if status == "done":                      # free the disk: big downloads and installed packages in tmp/ go, small evidence stays
+        run("find", f"work/{a['item']}", "-path", "*/tmp/*", "(", "-type", "f", "-size", "+10240", "-o", "-type", "d", "(", "-name", "node_modules",
+            "-o", "-name", "*venv", ")", ")", "-prune", "-exec", "rm", "-rf", "{}", "+")
+    archive_done()
+    for cmd in ("add", "-A", "--ignore-errors"), ("-c", "user.name=loop", "-c", "user.email=loop@localhost", "commit", "-qm", f"{a['item']} {a['role']}: {status}"):
+        tries = 5   # another git may hold the lock for a moment
+        while (r := run("git", *cmd))[0] and "index.lock" in r[1] and (tries := tries - 1):
+            time.sleep(3)
+        if r[0]:
+            log(f"ERROR git {cmd[-1 if len(cmd) > 3 else 0]}: {r[1][-300:]}")
+    return True
+
+
+def tick():
+    with locked("tick.lock"):
+        st = load()
+        try:
+            for a in list(st["agents"]):
+                if finished(st, a):
+                    st["agents"].remove(a)
+            archive_done()
+            held = {a["item"] for a in st["agents"]}
+            for i in items():
+                if i[2] == "claimed" and i[0] not in held:      # a start or a stop was cut short
+                    set_status(i[0], "ready")
+            if len(st["agents"]) >= AGENTS:
+                return
+            # The goal with the fewest agents at work goes next. Then waiting work before new work, then the goal served longest ago.
+            goal = {i[0]: (re.findall(r"(?m)^goal: *(\S+)", i[3]) or GOALS)[0] for i in items()}
+            busy = [goal.get(a["item"], a.get("goal")) for a in st["agents"]]
+            work = [(i, goal[i[0]]) for i in items() if i[2] in ("ready", "check") and i[0] not in held]
+            work += [(("open-" + g, "its own choice", "open", ""), g) for g in GOALS
+                     if g not in [w[1] for w in work] and busy.count(g) < NEW_MAX and st.get("rest", {}).get(g, 0) < time.time()]
+            item, g = min(work, key=lambda w: (busy.count(w[1]), w[0][2] == "open", st.get("last", {}).get(w[1], 0)), default=(None, None))
+            if not item:
+                return note(st, f"DRY: no agent finds anything worth doing, {len(held)} at work")
+            room, line = quota()
+            if not room or (free := shutil.disk_usage(HOME).free / 1e9) < DISK_MIN:
+                return note(st, f"HOLD: {line}" if not room else f"HOLD, disk: {free:.0f} GB free")
+            start(st, item, g, line)
+        finally:
+            write(STATE, json.dumps(st, indent=1))
+
+
+# --- commands --------------------------------------------------------------------------------------------------------
+
+def daemon_pid():
+    """The pid of the running loop, or None. It holds a lock for as long as it lives, so a stale number is never trusted."""
+    with open(HOME / "daemon.lock", "a+") as f:
+        try:
+            fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return None
+        except OSError:
+            f.seek(0)
+            return int(f.read() or 0)
+
+
+def daemon():
+    with open(HOME / "daemon.lock", "a+") as f:
+        fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        f.truncate(0)
+        f.write(str(os.getpid()))
+        f.flush()
+        last = ""
+        while True:
+            p = subprocess.run([sys.executable, __file__, "tick"], capture_output=True, text=True)
+            err = p.stderr.strip()[-300:]
+            if err and err != last:
+                log(f"ERROR tick: {err}")
+            last = err
+            time.sleep(60)
+
+
+def status():
+    st, pid = load(), daemon_pid()
+    print(f"loop: {f'running (pid {pid})' if pid else 'stopped'}")
+    print(f"agents: {len(st['agents'])} of at most {AGENTS}")
+    for a in st["agents"]:
+        print(f"  {a['name']}, {(time.time() - a['began']) / 60:.0f} min, ${cost(a['session']):.2f}. Watch it: claude attach {a['id']}")
+    room, line = quota()
+    print(f"quota: {line}. {'Room to start an agent.' if room else 'No room to start an agent.'}")
+    print("board:")
+    for iid, title, s, _ in items():
+        print(f"  {iid:<12} {s:<22} {title}")
+    good = {i[3] for i in items() if STATUS.fullmatch(i[2])}
+    for block in re.split(r"(?m)^(?=## )", BOARD.read_text())[1:]:
+        if block not in good:
+            print(f"  SKIPPED, because its heading or status isn't in the right form: {block.splitlines()[0]}")
+    print("last events:\n  " + "\n  ".join(RUNS.read_text().splitlines()[-6:] if RUNS.exists() else ["none"]))
+
+
+def main():
+    cmd, args = (sys.argv + [""])[1], sys.argv[2:]
+    if cmd == "start":
+        if daemon_pid():
+            sys.exit("already running")
+        subprocess.Popen([sys.executable, __file__, "daemon"], cwd=HOME, start_new_session=True,
+                         stdin=subprocess.DEVNULL, stdout=open(HOME / "daemon.out", "a"), stderr=subprocess.STDOUT)
+        for _ in range(20):
+            time.sleep(1)
+            if daemon_pid():
+                return print("started")
+        print("did not start, see daemon.out")
+    elif cmd == "stop":
+        pid = daemon_pid()
+        if pid:
+            os.kill(pid, signal.SIGTERM)
+        with locked("tick.lock"):
+            st = load()
+            n, left = len(st["agents"]), []
+            for a in st["agents"] if "--now" in args else []:
+                if run("claude", "stop", a["id"])[0] and ((now := agents()) is None or any(x["id"] == a["id"] and x.get("state") == "working" for x in now)):
+                    left.append(a)
+                    print(f"could not stop {a['name']}. Try: claude stop {a['id']}")
+                    continue
+                if a["item"] != a["name"]:
+                    set_status(a["item"], a["was"])
+                log(f"STOPPED {a['item']} {a['id']} by hand")
+            if "--now" in args:
+                st["agents"] = left
+                write(STATE, json.dumps(st, indent=1))
+        print("stopped" + (f"; {n} still working, and the next start picks them up" if n and "--now" not in args else ""))
+    elif cmd == "set" and len(args) == 2:
+        set_status(*args)
+    elif cmd == "take" and len(args) == 3:
+        take(*args)
+    elif cmd in ("status", "tick", "daemon"):
+        {"status": status, "tick": tick, "daemon": daemon}[cmd]()
+    else:
+        sys.exit(__doc__)
+
+
+if __name__ == "__main__":
+    main()
