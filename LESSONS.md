@@ -1,6 +1,6 @@
 # Lessons
 
-What we learned in the loop's first four days. The loop's agents don't need to read this.
+What we learned in the loop's first two and a half days. The loop's agents don't need to read this.
 
 ## Design
 

@@ -4,7 +4,7 @@ A script that keeps a few background [Claude Code](https://code.claude.com/docs)
 
 It's one Python file, a board and a log in Markdown, and a page of rules. You steer it by editing the board.
 
-**What it has done.** In its first four days our copy ran more than 450 agents on physics, engineering, literature reviews, and business research. Early on, second agents sent back 42 of 155 pieces of work because the main claim had to change. [LESSONS.md](LESSONS.md) has the rest, including what went wrong.
+**What it has done.** In its first two and a half days our copy ran more than 450 agents on physics, engineering, literature reviews, and business research. Early on, second agents sent back 42 of 155 pieces of work because the main claim had to change. [LESSONS.md](LESSONS.md) has the rest, including what went wrong.
 
 ## Before you start
 
