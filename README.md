@@ -6,6 +6,14 @@ It's one Python file, a board and a log in Markdown, and a page of rules. You st
 
 **What it has done.** In its first two and a half days our copy ran more than 450 agents on physics, engineering, literature reviews, and business research. Early on, second agents sent back 42 of 155 pieces of work because the main claim had to change. [LESSONS.md](LESSONS.md) has the rest, including what went wrong.
 
+## Why it's small
+
+In 2026, Taylor Meek built a system to run a fleet of agents. It grew to about a million lines of code, and by December it was spending 60% of its time fixing its own bugs. Taylor started over with this loop, and wrote about it in [Too many robots](https://lingnik.com/2027/01/01/too-many-robots/).
+
+- **There's little to maintain.** The script is under 500 lines, so you can read all of it before you run it, and your quota goes to your questions, not to upkeep.
+- **Agents don't need to talk to each other.** Each one reads the board and the log, does one piece of work, adds what it learned, and stops. The next agent starts fresh.
+- **You stay in control.** What's running and what comes next are on one page that you can edit. A bigger system can get a lot done while you lose track of it.
+
 ## Before you start
 
 - **It spends your quota and acts while you're away.** Agents run on Opus in Claude Code's auto permission mode, for up to three hours each. They can read and write files, run programs, and use the web as you. The rules tell them not to spend money, contact anyone, or publish, but those are instructions, not a lock. Use a separate user account or machine if it holds anything you'd mind them seeing.
